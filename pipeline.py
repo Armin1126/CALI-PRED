@@ -974,6 +974,8 @@ def _write_run_config(args, datasets, histories=None, runtime_seconds=None):
     config = {
         "repository": "Armin1126/CALI-PRED", "git_commit": git_commit,
         "dataset": args.dataset, "seed": args.seed,
+        "split_protocol": "external_test_file" if args.test_data_path else "chronological_single_file",
+        "external_test_data_path": args.test_data_path,
         "feature_names": _dataset_sensor_cols(train_ds),
         "train_windows": len(train_ds), "validation_windows": len(val_ds),
         "test_windows": len(test_ds), "window_size": args.window_size,
@@ -1138,7 +1140,13 @@ def main(args: argparse.Namespace) -> None:
     # ------------------------------------------------------------------ #
     # 1. Load data and create DataLoaders
     # ------------------------------------------------------------------ #
-    logger.info("Loading dataset '%s' from '%s'...", args.dataset, args.data_path)
+    if args.test_data_path:
+        logger.info(
+            "Loading dataset '%s' with training/validation source '%s' and held-out test '%s'...",
+            args.dataset, args.data_path, args.test_data_path,
+        )
+    else:
+        logger.info("Loading dataset '%s' from '%s'...", args.dataset, args.data_path)
 
     train_ds, val_ds, test_ds, train_loader, val_loader, test_loader = create_dataloaders(
         dataset_name=args.dataset,
@@ -1148,6 +1156,7 @@ def main(args: argparse.Namespace) -> None:
         forecast_horizon=args.forecast_horizon,
         batch_size=args.batch_size,
         random_state=args.seed,
+        external_test_path=args.test_data_path,
     )
 
     n_features = train_ds.n_features
@@ -1782,6 +1791,12 @@ if __name__ == "__main__":
     parser.add_argument(
         "--data-path", type=str, default="data/metropt/MetroPT3(AirCompressor).csv",
         help="Path to the raw CSV file.",
+    )
+    parser.add_argument(
+        "--test-data-path", type=str, default=None,
+        help=("Optional independent test CSV. When set, --data-path is used "
+              "for chronological train/validation splitting and this file "
+              "remains held out for final testing."),
     )
     parser.add_argument("--window-size", type=int, default=60)
     parser.add_argument("--stride", type=int, default=10)
