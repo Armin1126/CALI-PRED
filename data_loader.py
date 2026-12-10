@@ -934,6 +934,70 @@ class RealCorruptionInjector:
 
         return corrupted, mask
 
+    def communication_delay(
+        self,
+        window: np.ndarray,
+        channels: Optional[list[int]] = None,
+        delay_steps: int = 3,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Simulate stale channel values arriving several samples late.
+
+        The returned fault mask is 1 for unaffected entries and 0 for
+        delayed entries. Delayed readings remain finite and therefore must
+        not be confused with the observation mask used by an imputer.
+        """
+        T, K = window.shape
+        if delay_steps < 1 or delay_steps >= T:
+            raise ValueError(f"delay_steps must be in [1, {T - 1}].")
+        if channels is None:
+            channels = self._rng.choice(K, size=min(2, K), replace=False).tolist()
+        if any(ch < 0 or ch >= K for ch in channels):
+            raise ValueError("channels contains an index outside the input window.")
+
+        corrupted = window.copy()
+        fault_mask = np.ones_like(window, dtype=np.int8)
+        for ch in channels:
+            corrupted[:delay_steps, ch] = window[0, ch]
+            corrupted[delay_steps:, ch] = window[:-delay_steps, ch]
+            fault_mask[:, ch] = 0
+        return corrupted, fault_mask
+
+    def gradual_degradation(
+        self,
+        window: np.ndarray,
+        channels: Optional[list[int]] = None,
+        drift_strength: float = 0.5,
+        noise_snr_db: float = 25.0,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Simulate gradual sensor bias drift with low-level measurement noise.
+
+        ``drift_strength`` is the final drift in per-channel standard
+        deviations. The result is a controlled corruption, not a claim that
+        this synthetic process reproduces a particular plant's failure law.
+        """
+        if drift_strength < 0 or not np.isfinite(drift_strength):
+            raise ValueError("drift_strength must be finite and non-negative.")
+        if not np.isfinite(noise_snr_db):
+            raise ValueError("noise_snr_db must be finite.")
+        T, K = window.shape
+        if channels is None:
+            channels = self._rng.choice(K, size=min(2, K), replace=False).tolist()
+        if any(ch < 0 or ch >= K for ch in channels):
+            raise ValueError("channels contains an index outside the input window.")
+
+        corrupted = window.copy()
+        fault_mask = np.ones_like(window, dtype=np.int8)
+        ramp = np.linspace(0.0, 1.0, T, dtype=np.float64)
+        for ch in channels:
+            scale = max(float(np.std(window[:, ch])), 1e-8)
+            drift = drift_strength * scale * ramp
+            signal_power = max(float(np.mean(window[:, ch] ** 2)), 1e-10)
+            noise_power = signal_power / (10.0 ** (noise_snr_db / 10.0))
+            noise = self._rng.normal(0.0, np.sqrt(noise_power), size=T)
+            corrupted[:, ch] = window[:, ch] + drift + noise
+            fault_mask[:, ch] = 0
+        return corrupted, fault_mask
+
     def gaussian_noise(
         self,
         window: np.ndarray,
@@ -1061,4 +1125,5 @@ if __name__ == "__main__":
           f"({x_tensor.dtype}), mask: {tuple(mask_tensor.shape)} ({mask_tensor.dtype})")
 
     print("\nAll smoke tests passed.")
+
 
