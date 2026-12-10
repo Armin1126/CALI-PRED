@@ -1,140 +1,179 @@
 #!/usr/bin/env python3
-"""
-benchmark_external_baselines.py
+"""Evaluate validation-fitted uncertainty baselines on held-out predictions.
 
-Evaluates CALIPRED against standard external calibration/UQ baselines on saved test predictions:
-1. Trust-Blind Baseline (Uncalibrated)
-2. Post-Hoc Temperature / Variance Scaling (Guo et al., ICML 2017)
-3. Standard Conformal Prediction (Romano et al., NeurIPS 2019)
-4. CALIPRED (Proposed Quality-Aware Dynamic Inflation)
-
-Runs in < 2 seconds using vectorized numpy operations.
+Calibration parameters are fitted only from the saved validation predictions;
+the chronological test predictions are used only for final evaluation. The
+split-conformal-style interval is reported with a temporal-dependence caveat:
+overlapping time-series windows are not exchangeable, so a formal coverage
+guarantee does not follow from this experiment.
 """
 
-import os
+from __future__ import annotations
+
+import argparse
 import glob
+import json
+import math
+import os
+from pathlib import Path
+
 import numpy as np
+from scipy.stats import norm
 
-def evaluate_baselines_on_predictions(npz_path: str):
-    data = np.load(npz_path)
-    
-    y_true = data["calipred_y_true"].flatten()
-    dti = data["calipred_dti"].flatten()
-    
-    # Baseline raw predictions
-    mu_base = data["baseline_mu"].flatten()
-    sigma_base = data["baseline_sigma"].flatten()
-    
-    # CALIPRED predictions
-    mu_cali = data["calipred_mu"].flatten()
-    sigma_cali = data["calipred_sigma"].flatten()
-    
-    n_samples = len(y_true)
-    
-    # Stratification masks
-    clean_mask = dti >= 0.70
-    degraded_mask = dti <= 0.50
-    
-    z_95 = 1.960
-    
-    # Gaussian CRPS calculation helper
-    def compute_crps(y, mu, sigma):
-        from scipy.stats import norm
-        sigma = np.maximum(sigma, 1e-6)
-        zeta = (y - mu) / sigma
-        crps = sigma * (zeta * (2 * norm.cdf(zeta) - 1) + 2 * norm.pdf(zeta) - 1.0 / np.sqrt(np.pi))
-        return np.mean(crps)
 
-    # 1. Uncalibrated Baseline
-    cov_95_uncal = np.mean(np.abs(y_true - mu_base) <= z_95 * sigma_base)
-    cov_deg_uncal = np.mean(np.abs(y_true[degraded_mask] - mu_base[degraded_mask]) <= z_95 * sigma_base[degraded_mask])
-    crps_clean_uncal = compute_crps(y_true[clean_mask], mu_base[clean_mask], sigma_base[clean_mask])
-    
-    # 2. Post-Hoc Temperature/Variance Scaling (Guo et al., 2017)
-    # Fit scalar s on first 20% (proxy validation split) to achieve 95% nominal coverage
-    n_val = int(0.20 * n_samples)
-    y_val, mu_val, sig_val = y_true[:n_val], mu_base[:n_val], sigma_base[:n_val]
-    y_test, mu_test, sig_test = y_true[n_val:], mu_base[n_val:], sigma_base[n_val:]
-    dti_test = dti[n_val:]
-    clean_test = dti_test >= 0.70
-    deg_test = dti_test <= 0.50
-    
-    # Search optimal global scale for 95% nominal target on validation
-    scales = np.linspace(0.5, 3.0, 250)
-    best_scale = 1.0
-    min_diff = 1.0
-    for s in scales:
-        c = np.mean(np.abs(y_val - mu_val) <= z_95 * (s * sig_val))
-        if abs(c - 0.95) < min_diff:
-            min_diff = abs(c - 0.95)
-            best_scale = s
-            
-    sigma_scaled = best_scale * sig_test
-    cov_95_scaled = np.mean(np.abs(y_test - mu_test) <= z_95 * sigma_scaled)
-    cov_deg_scaled = np.mean(np.abs(y_test[deg_test] - mu_test[deg_test]) <= z_95 * sigma_scaled[deg_test])
-    crps_clean_scaled = compute_crps(y_test[clean_test], mu_test[clean_test], sigma_scaled[clean_test])
-    
-    # 3. Standard Conformal Prediction (CQR / Romano et al., 2019)
-    # Non-conformity scores: R_i = |y - mu| / sigma
-    scores_val = np.abs(y_val - mu_val) / np.maximum(sig_val, 1e-6)
-    q_conf = np.quantile(scores_val, 0.95 * (1.0 + 1.0 / n_val))
-    
-    cov_95_conf = np.mean(np.abs(y_test - mu_test) <= q_conf * sig_test)
-    cov_deg_conf = np.mean(np.abs(y_test[deg_test] - mu_test[deg_test]) <= q_conf * sig_test[deg_test])
-    crps_clean_conf = compute_crps(y_test[clean_test], mu_test[clean_test], (q_conf / z_95) * sig_test[clean_test])
-    
-    # 4. CALIPRED
-    cov_95_cali = np.mean(np.abs(y_test - mu_cali[n_val:]) <= z_95 * sigma_cali[n_val:])
-    cov_deg_cali = np.mean(np.abs(y_test[deg_test] - mu_cali[n_val:][deg_test]) <= z_95 * sigma_cali[n_val:][deg_test])
-    crps_clean_cali = compute_crps(y_test[clean_test], mu_cali[n_val:][clean_test], sigma_cali[n_val:][clean_test])
-    
+def _array(data, key: str) -> np.ndarray:
+    if key not in data:
+        raise KeyError(f"Prediction artifact is missing required array {key!r}.")
+    result = np.asarray(data[key], dtype=np.float64).reshape(-1)
+    if result.size == 0 or not np.isfinite(result).all():
+        raise ValueError(f"Prediction array {key!r} is empty or contains non-finite values.")
+    return result
+
+
+def _validate_targets(y_left: np.ndarray, y_right: np.ndarray, label: str) -> None:
+    if y_left.shape != y_right.shape or not np.array_equal(y_left, y_right):
+        raise ValueError(f"The saved CALIPRED and baseline {label} targets do not match.")
+
+
+def _validation_nll_scale(y: np.ndarray, mu: np.ndarray, sigma: np.ndarray) -> float:
+    sigma = np.clip(sigma, 1e-8, None)
+    scale = float(np.sqrt(np.mean(((y - mu) / sigma) ** 2)))
+    if not np.isfinite(scale) or scale <= 0:
+        raise ValueError(f"Invalid validation-fitted sigma multiplier: {scale!r}.")
+    return scale
+
+
+def _conformal_multiplier(y: np.ndarray, mu: np.ndarray, sigma: np.ndarray, alpha: float) -> float:
+    sigma = np.clip(sigma, 1e-8, None)
+    scores = np.abs(y - mu) / sigma
+    # Finite-sample split-conformal rank. This remains an approximate
+    # diagnostic for temporally dependent, overlapping windows.
+    rank = min(int(math.ceil((len(scores) + 1) * (1.0 - alpha))), len(scores))
+    if rank < 1:
+        raise ValueError("Validation set is too small for the requested conformal level.")
+    return float(np.sort(scores)[rank - 1])
+
+
+def _gaussian_metrics(y: np.ndarray, mu: np.ndarray, sigma: np.ndarray) -> dict:
+    sigma = np.clip(sigma, 1e-8, None)
+    error = y - mu
+    levels = np.asarray([0.50, 0.60, 0.70, 0.80, 0.90, 0.95])
+    gaps = []
+    for level in levels:
+        z = norm.ppf((1.0 + level) / 2.0)
+        gaps.append(abs(float(level) - float(np.mean(np.abs(error) <= z * sigma))))
+    z95 = norm.ppf(0.975)
+    zeta = error / sigma
+    crps = sigma * (
+        zeta * (2.0 * norm.cdf(zeta) - 1.0)
+        + 2.0 * norm.pdf(zeta)
+        - 1.0 / np.sqrt(np.pi)
+    )
     return {
-        "Uncalibrated": (cov_95_uncal, cov_deg_uncal, crps_clean_uncal),
-        "PostHoc_Scaling": (cov_95_scaled, cov_deg_scaled, crps_clean_scaled),
-        "Conformal_Prediction": (cov_95_conf, cov_deg_conf, crps_clean_conf),
-        "CALIPRED": (cov_95_cali, cov_deg_cali, crps_clean_cali),
+        "n": int(y.size),
+        "mae": float(np.mean(np.abs(error))),
+        "interval_ece": float(np.mean(gaps)),
+        "coverage_95": float(np.mean(np.abs(error) <= z95 * sigma)),
+        "mean_interval_width_95": float(np.mean(2.0 * z95 * sigma)),
+        "gaussian_crps": float(np.mean(crps)),
     }
 
-def main():
-    import argparse
-    parser = argparse.ArgumentParser(description="Compare calibration baselines on saved predictions.")
-    parser.add_argument("--pred-paths", nargs="+", default=None,
-                        help="Explicit prediction NPZ files. Defaults to checkpoints/seed_*/test_predictions.npz.")
+
+def _conformal_interval_metrics(y: np.ndarray, mu: np.ndarray, sigma: np.ndarray, q: float) -> dict:
+    radius = q * np.clip(sigma, 1e-8, None)
+    error = np.abs(y - mu)
+    return {
+        "n": int(y.size),
+        "mae": float(np.mean(error)),
+        "coverage_95": float(np.mean(error <= radius)),
+        "mean_interval_width_95": float(np.mean(2.0 * radius)),
+        "normalized_residual_quantile": float(q),
+        "gaussian_crps": None,
+    }
+
+
+def evaluate_baselines_on_predictions(npz_path: str, alpha: float = 0.05) -> dict:
+    """Fit uncertainty corrections on validation arrays and score the test arrays."""
+    with np.load(npz_path, allow_pickle=False) as data:
+        y_val = _array(data, "val_y_true")
+        y_val_base = _array(data, "val_baseline_y_true")
+        _validate_targets(y_val, y_val_base, "validation")
+        mu_val_base = _array(data, "val_baseline_mu")
+        sigma_val_base = _array(data, "val_baseline_sigma")
+        mu_val_cali = _array(data, "val_mu")
+        sigma_val_cali = _array(data, "val_sigma")
+        if not (y_val.shape == mu_val_base.shape == sigma_val_base.shape == mu_val_cali.shape == sigma_val_cali.shape):
+            raise ValueError("Saved validation predictions have inconsistent shapes.")
+
+        y_test = _array(data, "calipred_y_true")
+        y_test_base = _array(data, "baseline_y_true")
+        _validate_targets(y_test, y_test_base, "test")
+        mu_test_base = _array(data, "baseline_mu")
+        sigma_test_base = _array(data, "baseline_sigma")
+        mu_test_cali = _array(data, "calipred_mu")
+        sigma_test_cali = _array(data, "calipred_sigma")
+        if not (y_test.shape == mu_test_base.shape == sigma_test_base.shape == mu_test_cali.shape == sigma_test_cali.shape):
+            raise ValueError("Saved test predictions have inconsistent shapes.")
+
+    scale = _validation_nll_scale(y_val, mu_val_base, sigma_val_base)
+    q = _conformal_multiplier(y_val, mu_val_base, sigma_val_base, alpha)
+    return {
+        "prediction_file": str(npz_path),
+        "validation_fit": {
+            "n": int(y_val.size),
+            "baseline_nll_sigma_scale": scale,
+            "split_conformal_normalized_residual_quantile": q,
+            "alpha": alpha,
+        },
+        "test": {
+            "trust_blind_raw_gaussian": _gaussian_metrics(y_test, mu_test_base, sigma_test_base),
+            "trust_blind_validation_nll_scaled": _gaussian_metrics(y_test, mu_test_base, sigma_test_base * scale),
+            "trust_blind_split_conformal_interval": _conformal_interval_metrics(y_test, mu_test_base, sigma_test_base, q),
+            "calipred_raw_gaussian": _gaussian_metrics(y_test, mu_test_cali, sigma_test_cali),
+        },
+        "caveat": (
+            "Validation only was used to fit scaling and conformal parameters. "
+            "Because the observations are chronological and windows may overlap, "
+            "the split-conformal interval is an empirical comparator and does not "
+            "carry a formal exchangeability-based coverage guarantee."
+        ),
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Compare validation-fitted calibration baselines on held-out predictions."
+    )
+    parser.add_argument(
+        "--pred-paths", nargs="+", default=None,
+        help="One or more pipeline test_predictions.npz files. Defaults to common run-artifact folders.",
+    )
+    parser.add_argument("--alpha", type=float, default=0.05, help="Miscoverage level for the split-conformal interval.")
+    parser.add_argument("--output", type=str, default="reviewer_baseline_comparison.json")
     args = parser.parse_args()
-    candidate_paths = args.pred_paths or glob.glob("checkpoints/seed_*/test_predictions.npz")
-    if not candidate_paths and args.pred_paths is None:
-        candidate_paths = glob.glob("checkpoints/test_predictions.npz")
-        
-    if not candidate_paths:
-        print("[ERROR] No prediction files found in checkpoints/")
-        return
-        
-    print(f"Found {len(candidate_paths)} prediction files. Evaluating external baselines...")
-    
-    all_results = {"Uncalibrated": [], "PostHoc_Scaling": [], "Conformal_Prediction": [], "CALIPRED": []}
-    
-    for p in candidate_paths:
-        print(f"\n--> Processing: {p}")
-        res = evaluate_baselines_on_predictions(p)
-        for k in all_results:
-            all_results[k].append(res[k])
-            
-    print("\n" + "="*85)
-    print("  EXTERNAL CALIBRATION & UQ BASELINE COMPARISON TABLE (Mean across Seeds)")
-    print("="*85)
-    print(f"{'Method / Baseline':<32} | {'95% Overall Cov':<15} | {'Degraded Cov (DTI<=0.5)':<23} | {'Clean CRPS (DTI>=0.7)':<20}")
-    print("-" * 85)
-    
-    for k, v in all_results.items():
-        arr = np.array(v)
-        mean_cov95 = np.mean(arr[:, 0])
-        std_cov95 = np.std(arr[:, 0])
-        mean_cov_deg = np.mean(arr[:, 1])
-        mean_crps_clean = np.mean(arr[:, 2])
-        
-        print(f"{k:<32} | {mean_cov95:.4f} ± {std_cov95:.4f}  | {mean_cov_deg:.4f}                  | {mean_crps_clean:.4f}")
-        
-    print("="*85)
+    if not (0.0 < args.alpha < 1.0):
+        parser.error("--alpha must be between 0 and 1.")
+
+    paths = args.pred_paths or (
+        glob.glob("artifacts/**/predictions/test_predictions.npz", recursive=True)
+        + glob.glob("checkpoints/**/test_predictions.npz", recursive=True)
+    )
+    paths = sorted(set(paths))
+    if not paths:
+        parser.error("No test_predictions.npz files found; pass --pred-paths explicitly.")
+
+    results = []
+    for path in paths:
+        print(f"Evaluating with validation-only calibration: {path}")
+        results.append(evaluate_baselines_on_predictions(path, alpha=args.alpha))
+
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("w", encoding="utf-8") as handle:
+        json.dump({"runs": results}, handle, indent=2)
+    print(f"Saved validation-fitted baseline comparison to {output}")
+
 
 if __name__ == "__main__":
     main()
+
