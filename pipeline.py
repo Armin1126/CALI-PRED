@@ -121,6 +121,7 @@ def compute_dti_for_batch(
     missing_rate_sampler: Optional[Callable[[], float]] = None,
     use_dqa: bool = True,
     use_iri: bool = True,
+    iri_aggregation: str = "mean",
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     Compute real DTI for a batch of clean windows by:
@@ -205,11 +206,16 @@ def compute_dti_for_batch(
             iri_grid = np.ones((T, K), dtype=np.float32)
         else:
             try:
-                ensemble_out = iri_engine.impute_ensemble(x_corrupted, mask)  # (2, T, K)
-                eval_mask = (1 - mask).astype(np.int8)
+                ensemble_out, validation_out, eval_mask = iri_engine.impute_ensemble(
+                    x_corrupted, mask, return_validation=True,
+                )  # each output has shape (2, T, K); eval_mask marks observed holdouts
+                iri_validation_outputs = ensemble_out.copy()
+                iri_validation_outputs[:, eval_mask.astype(bool)] = validation_out[:, eval_mask.astype(bool)]
                 iri_grid = iri_engine.compute_iri(
-                    ensemble_out, window, eval_mask,
-                )  # (T, K)
+                    iri_validation_outputs,
+                    np.nan_to_num(x_corrupted, nan=0.0),
+                    eval_mask,
+                )  # (T, K); IRI uses only input-visible self-supervised targets
                 x_imputed = ensemble_out.mean(axis=0).astype(np.float32)  # (T, K)
             except Exception:
                 iri_grid = np.full((T, K), 0.5)
@@ -218,8 +224,21 @@ def compute_dti_for_batch(
 
         # Step 4: Fuse DQA * IRI → DTI
         dti_grid = fusion_engine.compute_dti(dqa_score, iri_grid)  # (T, K)
-        # Average across channels to get per-timestep DTI for the Transformer
-        dti_per_timestep = np.mean(dti_grid, axis=1)  # (T,)
+        # The predictor consumes one trust value per timestep. Keep the
+        # channel reduction explicit so aggregation sensitivity can be run.
+        if iri_aggregation == "mean":
+            dti_per_timestep = np.mean(dti_grid, axis=1)
+        elif iri_aggregation == "median":
+            dti_per_timestep = np.median(dti_grid, axis=1)
+        elif iri_aggregation == "q25":
+            dti_per_timestep = np.quantile(dti_grid, 0.25, axis=1)
+        elif iri_aggregation == "min":
+            dti_per_timestep = np.min(dti_grid, axis=1)
+        else:
+            raise ValueError(
+                "iri_aggregation must be one of: mean, median, q25, min; "
+                f"got {iri_aggregation!r}."
+            )
 
         dti_batch[i] = dti_per_timestep
         x_imputed_batch[i] = x_imputed
@@ -290,6 +309,7 @@ def precompute_trust_and_imputed(
     missing_rate_sampler: Optional[Callable[[], float]] = None,
     use_dqa: bool = True,
     use_iri: bool = True,
+    iri_aggregation: str = "mean",
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     Runs DTI and Imputation precomputation on a full dataset in batches
@@ -317,6 +337,7 @@ def precompute_trust_and_imputed(
             missing_rate_sampler=missing_rate_sampler,
             use_dqa=use_dqa,
             use_iri=use_iri,
+            iri_aggregation=iri_aggregation,
         )
         all_dti.append(dti_batch)
         all_imputed.append(x_imputed_batch)
@@ -354,6 +375,7 @@ def train_model(
     checkpoint_metadata: Optional[dict] = None,
     use_dqa: bool = True,
     use_iri: bool = True,
+    iri_aggregation: str = "mean",
 ) -> dict:
     """
     Real DataLoader-based training loop with:
@@ -444,6 +466,7 @@ def train_model(
                         corruption_loader, baseline_corr,
                         missing_rate_sampler=missing_rate_sampler,
                         use_dqa=use_dqa, use_iri=use_iri,
+                        iri_aggregation=iri_aggregation,
                     )
                     dti_tensor = torch.as_tensor(dti_np, dtype=torch.float32)
                     x_imputed = torch.as_tensor(x_imputed_np, dtype=torch.float32)
@@ -457,6 +480,7 @@ def train_model(
                         corruption_loader, baseline_corr,
                         missing_rate_sampler=missing_rate_sampler,
                         use_dqa=use_dqa, use_iri=use_iri,
+                        iri_aggregation=iri_aggregation,
                     )
                     dti_tensor = torch.ones(B, T, dtype=torch.float32)
                     x_imputed = torch.as_tensor(x_imputed_np, dtype=torch.float32)
@@ -537,6 +561,7 @@ def train_model(
                             corruption_loader, baseline_corr,
                             missing_rate_sampler=missing_rate_sampler,
                             use_dqa=use_dqa, use_iri=use_iri,
+                            iri_aggregation=iri_aggregation,
                         )
                         dti_tensor = torch.as_tensor(dti_np, dtype=torch.float32)
                         x_imputed = torch.as_tensor(x_imputed_np, dtype=torch.float32)
@@ -550,6 +575,7 @@ def train_model(
                             corruption_loader, baseline_corr,
                             missing_rate_sampler=missing_rate_sampler,
                             use_dqa=use_dqa, use_iri=use_iri,
+                            iri_aggregation=iri_aggregation,
                         )
                         dti_tensor = torch.ones(B, T, dtype=torch.float32)
                         x_imputed = torch.as_tensor(x_imputed_np, dtype=torch.float32)
@@ -678,6 +704,7 @@ def evaluate_model(
     target_timestamps: Optional[np.ndarray] = None,
     use_dqa: bool = True,
     use_iri: bool = True,
+    iri_aggregation: str = "mean",
 ) -> dict:
     """
     Run inference on the test set and compute calibration metrics.
@@ -718,6 +745,7 @@ def evaluate_model(
                         missing_rate=missing_rate,
                         missing_rate_sampler=missing_rate_sampler,
                         use_dqa=use_dqa, use_iri=use_iri,
+                        iri_aggregation=iri_aggregation,
                     )
                     dti_tensor = torch.as_tensor(dti_np, dtype=torch.float32)
                     x_imputed = torch.as_tensor(x_imputed_np, dtype=torch.float32)
@@ -732,6 +760,7 @@ def evaluate_model(
                         missing_rate=missing_rate,
                         missing_rate_sampler=missing_rate_sampler,
                         use_dqa=use_dqa, use_iri=use_iri,
+                        iri_aggregation=iri_aggregation,
                     )
                     dti_tensor = torch.ones(B, T, dtype=torch.float32)
                     x_imputed = torch.as_tensor(x_imputed_np, dtype=torch.float32)
@@ -952,7 +981,16 @@ def _write_run_config(args, datasets, histories=None, runtime_seconds=None):
         "prediction_unit": "one_step_forecast", "development_run": bool(args.development),
         "training_only": bool(args.train_only), "prediction_only": bool(args.predict_only),
         "epochs": args.epochs, "seed": args.seed,
-        "calibration_weight": 0.2, "missingness_protocol": "synthetic_MAR",
+        "calibration_weight": args.calibration_weight,
+        "dqa_weights": list(args.dqa_weights),
+        "iri_aggregation": args.iri_aggregation,
+        "iri_configuration": {
+            "d_model": 64, "learning_rate": 1e-3,
+            "epochs": 3 if args.development else args.iri_epochs,
+            "holdout_fraction": 0.15,
+            "model_names": ["SAITS-style", "BRITS-style"],
+        },
+        "missingness_protocol": "synthetic_MAR",
         "components": {"dqa": not args.disable_dqa, "iri": not args.disable_iri,
                        "trust_attention": not args.disable_trust_attention,
                        "uncertainty_inflation": not args.disable_uncertainty_inflation},
@@ -1140,6 +1178,7 @@ def main(args: argparse.Namespace) -> None:
     # 2. Initialize pipeline components
     # ------------------------------------------------------------------ #
     dqa_engine = UpstreamDQAEngine(
+        weights=tuple(args.dqa_weights),
         freshness_tau_seconds=60.0,
         max_corr_mae=0.5,
     )
@@ -1185,6 +1224,7 @@ def main(args: argparse.Namespace) -> None:
         corruption_loader, baseline_corr, n_features,
         missing_rate_sampler=train_val_sampler,
         use_dqa=not args.disable_dqa, use_iri=not args.disable_iri,
+        iri_aggregation=args.iri_aggregation,
     )
     train_ds = TrustCachedDataset(train_ds, train_dti, train_imputed)
 
@@ -1194,6 +1234,7 @@ def main(args: argparse.Namespace) -> None:
         corruption_loader, baseline_corr, n_features,
         missing_rate_sampler=train_val_sampler,
         use_dqa=not args.disable_dqa, use_iri=not args.disable_iri,
+        iri_aggregation=args.iri_aggregation,
     )
     val_ds = TrustCachedDataset(val_ds, val_dti, val_imputed)
 
@@ -1204,6 +1245,7 @@ def main(args: argparse.Namespace) -> None:
             corruption_loader, baseline_corr, n_features,
             missing_rate_sampler=test_sampler,
             use_dqa=not args.disable_dqa, use_iri=not args.disable_iri,
+            iri_aggregation=args.iri_aggregation,
         )
         test_ds = TrustCachedDataset(test_ds, test_dti, test_imputed)
 
@@ -1282,9 +1324,21 @@ def main(args: argparse.Namespace) -> None:
                          "use_trust_attention": not args.disable_trust_attention,
                          "use_uncertainty_inflation": not args.disable_uncertainty_inflation},
         "components": {"dqa": not args.disable_dqa, "iri": not args.disable_iri},
+        "dqa_weights": list(args.dqa_weights),
+        "iri_aggregation": args.iri_aggregation,
+        "iri_configuration": {
+            "d_model": iri_engine.d_model, "learning_rate": iri_engine.lr,
+            "epochs": iri_engine.epochs, "holdout_fraction": iri_engine.holdout_frac,
+            "model_names": list(iri_engine.model_names),
+        },
         "training_config": {"epochs": args.epochs, "learning_rate": args.lr,
                             "sigma_lr_multiplier": args.sigma_lr_multiplier,
-                            "calibration_weight": 0.2, "forecast_horizon": args.forecast_horizon},
+                            "calibration_weight": args.calibration_weight,
+                            "beta_nll": args.beta_nll,
+                            "iri_epochs": args.iri_epochs,
+                            "dqa_weights": list(args.dqa_weights),
+                            "iri_aggregation": args.iri_aggregation,
+                            "forecast_horizon": args.forecast_horizon},
         "code_revision": code_revision,
     }
 
@@ -1311,6 +1365,7 @@ def main(args: argparse.Namespace) -> None:
             val_warmup_epochs=args.val_warmup_epochs,
             checkpoint_metadata=checkpoint_metadata,
             use_dqa=not args.disable_dqa, use_iri=not args.disable_iri,
+            iri_aggregation=args.iri_aggregation,
         )
 
     # ------------------------------------------------------------------ #
@@ -1360,6 +1415,7 @@ def main(args: argparse.Namespace) -> None:
             val_warmup_epochs=args.val_warmup_epochs,
             checkpoint_metadata=checkpoint_metadata,
             use_dqa=not args.disable_dqa, use_iri=not args.disable_iri,
+            iri_aggregation=args.iri_aggregation,
         )
 
     # ------------------------------------------------------------------ #
@@ -1393,6 +1449,10 @@ def main(args: argparse.Namespace) -> None:
                 raise ValueError(f"{name} checkpoint model configuration does not match the prediction arguments.")
             if metadata.get("components") != checkpoint_metadata["components"]:
                 raise ValueError(f"{name} checkpoint component settings do not match the prediction arguments.")
+            if metadata.get("dqa_weights") != list(args.dqa_weights):
+                raise ValueError(f"{name} checkpoint DQA weights do not match --dqa-weights.")
+            if metadata.get("iri_aggregation") != args.iri_aggregation:
+                raise ValueError(f"{name} checkpoint IRI aggregation does not match --iri-aggregation.")
 
     if args.train_only:
         _write_run_config(args, (train_ds, val_ds, test_ds),
@@ -1419,6 +1479,7 @@ def main(args: argparse.Namespace) -> None:
         missing_rate_sampler=train_val_sampler,
         target_timestamps=_dataset_target_timestamps(val_ds),
         use_dqa=not args.disable_dqa, use_iri=not args.disable_iri,
+        iri_aggregation=args.iri_aggregation,
     )
     val_results_baseline = evaluate_model(
         model_baseline, val_loader,
@@ -1429,6 +1490,7 @@ def main(args: argparse.Namespace) -> None:
         missing_rate_sampler=train_val_sampler,
         target_timestamps=_dataset_target_timestamps(val_ds),
         use_dqa=not args.disable_dqa, use_iri=not args.disable_iri,
+        iri_aggregation=args.iri_aggregation,
     )
     if not np.array_equal(val_results_calipred["target_timestamp"], val_results_baseline["target_timestamp"]):
         raise ValueError("Validation forecast timestamps differ between models.")
@@ -1505,6 +1567,7 @@ def main(args: argparse.Namespace) -> None:
         sigma_scale=calipred_sigma_scale if args.apply_validation_sigma_scaling else 1.0,
         target_timestamps=_dataset_target_timestamps(test_ds),
         use_dqa=not args.disable_dqa, use_iri=not args.disable_iri,
+        iri_aggregation=args.iri_aggregation,
     )
     results_baseline = evaluate_model(
         model_baseline, test_loader,
@@ -1516,6 +1579,7 @@ def main(args: argparse.Namespace) -> None:
         sigma_scale=baseline_sigma_scale if args.apply_validation_sigma_scaling else 1.0,
         target_timestamps=_dataset_target_timestamps(test_ds),
         use_dqa=not args.disable_dqa, use_iri=not args.disable_iri,
+        iri_aggregation=args.iri_aggregation,
     )
     validate_prediction_artifact(val_results_calipred, "one_step_forecast")
     validate_prediction_artifact(val_results_baseline, "one_step_forecast")
@@ -1751,6 +1815,15 @@ if __name__ == "__main__":
                         help="Successful development run_config.json required before non-development training.")
     parser.add_argument("--clean-fraction", type=float, default=0.25,
                         help="Fraction of clean windows (missing_rate = 0.0) sampled.")
+    parser.add_argument(
+        "--dqa-weights", type=float, nargs=3, default=(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
+        metavar=("COMPLETENESS", "FRESHNESS", "CONSISTENCY"),
+        help="Non-negative DQA weights; must sum to 1. Use the same values for a matched run.",
+    )
+    parser.add_argument(
+        "--iri-aggregation", choices=("mean", "median", "q25", "min"), default="mean",
+        help="Per-timestep channel reduction for IRI/DTI sensitivity experiments.",
+    )
     parser.add_argument("--max-severity", type=float, default=0.45,
                         help="Maximum missingness rate for corrupted windows.")
     parser.add_argument(
