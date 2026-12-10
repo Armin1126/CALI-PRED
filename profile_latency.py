@@ -77,8 +77,15 @@ def main():
         # DQA
         dqa_score = dqa_engine.compute_dqa_score(mask, ts_window, ts_window[-1] + 0.5, x_corrupted, baseline_corr)
         # IRI
-        ensemble_out = iri_engine.impute_ensemble(x_corrupted, mask)
-        iri_grid = iri_engine.compute_iri(ensemble_out, window, 1 - mask)
+        ensemble_out, validation_out, eval_mask = iri_engine.impute_ensemble(
+            x_corrupted, mask, return_validation=True,
+        )
+        iri_validation_outputs = ensemble_out.copy()
+        eval_positions = eval_mask.astype(bool)
+        iri_validation_outputs[:, eval_positions] = validation_out[:, eval_positions]
+        iri_grid = iri_engine.compute_iri(
+            iri_validation_outputs, np.nan_to_num(x_corrupted, nan=0.0), eval_mask,
+        )
         x_imputed = ensemble_out.mean(axis=0)
         # Fusion
         dti_grid = fusion_engine.compute_dti(dqa_score, iri_grid)
@@ -121,8 +128,15 @@ def main():
 
         # Step 3: IRI
         t_start = time.perf_counter()
-        ensemble_out = iri_engine.impute_ensemble(x_corrupted, mask)
-        iri_grid = iri_engine.compute_iri(ensemble_out, window, (1 - mask).astype(np.int8))
+        ensemble_out, validation_out, eval_mask = iri_engine.impute_ensemble(
+            x_corrupted, mask, return_validation=True,
+        )
+        iri_validation_outputs = ensemble_out.copy()
+        eval_positions = eval_mask.astype(bool)
+        iri_validation_outputs[:, eval_positions] = validation_out[:, eval_positions]
+        iri_grid = iri_engine.compute_iri(
+            iri_validation_outputs, np.nan_to_num(x_corrupted, nan=0.0), eval_mask,
+        )
         x_imputed = ensemble_out.mean(axis=0).astype(np.float32)
         t_iri.append(time.perf_counter() - t_start)
 
@@ -165,4 +179,5 @@ def main():
 
 if __name__ == "__main__":
     main()
+
 
