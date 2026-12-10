@@ -1,0 +1,4 @@
+# PyPOTS 2.0.0 includes SAITS, BRITS, and USGAN (GAN-based imputation).
+# Install after the repository's normal Colab requirements; do not reinstall Torch.
+pypots==2.0.0
+
