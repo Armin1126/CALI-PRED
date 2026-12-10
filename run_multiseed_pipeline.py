@@ -11,6 +11,7 @@ Usage:
 """
 
 import argparse
+import json
 import logging
 import os
 import subprocess
@@ -25,6 +26,39 @@ logger = logging.getLogger("MultiSeedOrchestrator")
 
 from multiseed_coverage_diagnostics import run_multiseed_diagnostics
 
+
+def _read_matching_run_config(config_path, args, seed):
+    """Refuse to resume artifacts created with a different experiment setup."""
+    if not os.path.isfile(config_path):
+        return False
+    with open(config_path, "r", encoding="utf-8") as handle:
+        config = json.load(handle)
+    expected = {
+        "dataset": args.dataset,
+        "seed": seed,
+        "epochs": args.epochs,
+        "calibration_weight": args.calibration_weight,
+        "dqa_weights": list(args.dqa_weights),
+        "iri_aggregation": args.iri_aggregation,
+    }
+    actual = {key: config.get(key) for key in expected}
+    arguments = config.get("arguments", {})
+    expected_arguments = {
+        "stride": args.stride,
+        "max_windows": args.max_windows,
+        "iri_epochs": args.iri_epochs,
+        "sigma_floor": args.sigma_floor,
+        "sigma_lr_multiplier": args.sigma_lr_multiplier,
+        "sigma_init_bias": args.sigma_init_bias,
+    }
+    actual_arguments = {key: arguments.get(key) for key in expected_arguments}
+    if actual != expected or actual_arguments != expected_arguments:
+        raise ValueError(
+            f"Existing run artifacts at {config_path} do not match this configuration. "
+            "Choose a new --artifact-dir to keep both experiments."
+        )
+    return True
+
 def main():
     parser = argparse.ArgumentParser(description="Multi-Seed CALI-PRED Pipeline Runner")
     parser.add_argument(
@@ -34,8 +68,13 @@ def main():
     parser.add_argument("--dataset", type=str, default="metropt")
     parser.add_argument("--stride", type=int, default=100)
     parser.add_argument("--epochs", type=int, default=30)
-    parser.add_argument("--max-windows", type=int, default=1500)
+    parser.add_argument("--max-windows", type=int, default=None,
+                        help="Optional cap for development runs; omit for full-split experiments.")
     parser.add_argument("--seeds", type=int, nargs="+", default=[42, 123, 456])
+    parser.add_argument("--dqa-weights", type=float, nargs=3,
+                        default=(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0),
+                        metavar=("COMPLETENESS", "FRESHNESS", "CONSISTENCY"))
+    parser.add_argument("--iri-aggregation", choices=("mean", "median", "q25", "min"), default="mean")
     parser.add_argument("--sigma-floor", type=float, default=0.10)
     parser.add_argument("--sigma-lr-multiplier", type=float, default=0.50)
     parser.add_argument("--sigma-init-bias", type=float, default=0.50)
@@ -48,6 +87,8 @@ def main():
                         help="Root directory for per-seed artifacts; defaults to --checkpoint-dir.")
     parser.add_argument("--mini-run-report", type=str, required=True,
                         help="Successful development run_config.json required before full experiments.")
+    parser.add_argument("--resume-existing", action=argparse.BooleanOptionalAction, default=True,
+                        help="Reuse complete matching seeds or predict from their saved checkpoints (default: enabled).")
     args = parser.parse_args()
 
     artifact_root = args.artifact_dir or args.checkpoint_dir
@@ -62,6 +103,32 @@ def main():
         seed_artifact_dir = os.path.join(artifact_root, f"seed_{seed}")
         seed_ckpt_dir = os.path.join(seed_artifact_dir, "checkpoints")
         os.makedirs(seed_ckpt_dir, exist_ok=True)
+
+        config_path = os.path.join(seed_artifact_dir, "run_config.json")
+        pred_file = os.path.join(seed_artifact_dir, "predictions", "test_predictions.npz")
+        config_matches = _read_matching_run_config(config_path, args, seed)
+        if args.resume_existing and config_matches and os.path.isfile(pred_file):
+            try:
+                with np.load(pred_file, allow_pickle=False) as saved:
+                    saved_dataset = str(saved["dataset"].item())
+                    saved_seed = int(saved["seed"].item())
+                    if saved_dataset != args.dataset or saved_seed != seed:
+                        raise ValueError("Saved prediction artifact metadata does not match the requested seed/dataset.")
+            except Exception as exc:
+                raise ValueError(f"Cannot safely reuse prediction artifact {pred_file}: {exc}") from exc
+            logger.info("Reusing completed seed %d from persistent artifacts.", seed)
+            pred_paths.append(pred_file)
+            continue
+
+        checkpoint_files = [
+            os.path.join(seed_ckpt_dir, "best_model_calipred.pt"),
+            os.path.join(seed_ckpt_dir, "best_model_baseline.pt"),
+        ]
+        checkpoints_ready = all(os.path.isfile(path) for path in checkpoint_files)
+        if args.resume_existing and checkpoints_ready and not config_matches and os.path.isfile(config_path):
+            # _read_matching_run_config raises on a mismatch; this condition
+            # is retained for clarity if the helper's behavior is changed.
+            raise ValueError(f"Checkpoint directory {seed_ckpt_dir} contains a different run configuration.")
 
         cmd = [
             sys.executable, "pipeline.py",
@@ -78,16 +145,21 @@ def main():
             "--sigma-init-bias", str(args.sigma_init_bias),
             "--calibration-weight", str(args.calibration_weight),
             "--iri-epochs", str(args.iri_epochs),
+            "--dqa-weights", *[str(v) for v in args.dqa_weights],
+            "--iri-aggregation", args.iri_aggregation,
             "--seed", str(seed),
         ]
         if args.max_windows is not None:
             cmd.extend(["--max-windows", str(args.max_windows)])
 
-        logger.info("Executing: %s", " ".join(cmd))
-        ret = subprocess.run(cmd)
-        if ret.returncode != 0:
-            logger.error("Seed %d failed with return code %d", seed, ret.returncode)
-            raise subprocess.CalledProcessError(ret.returncode, cmd)
+        if checkpoints_ready and args.resume_existing and config_matches:
+            logger.info("Found matching checkpoints for seed %d; skipping training and resuming prediction.", seed)
+        else:
+            logger.info("Executing: %s", " ".join(cmd))
+            ret = subprocess.run(cmd)
+            if ret.returncode != 0:
+                logger.error("Seed %d failed with return code %d", seed, ret.returncode)
+                raise subprocess.CalledProcessError(ret.returncode, cmd)
 
         predict_cmd = [
             sys.executable, "pipeline.py",
@@ -102,6 +174,8 @@ def main():
             "--sigma-init-bias", str(args.sigma_init_bias),
             "--calibration-weight", str(args.calibration_weight),
             "--iri-epochs", str(args.iri_epochs),
+            "--dqa-weights", *[str(v) for v in args.dqa_weights],
+            "--iri-aggregation", args.iri_aggregation,
             "--seed", str(seed),
         ]
         if args.apply_validation_sigma_scaling:
@@ -114,7 +188,6 @@ def main():
             logger.error("Prediction for seed %d failed with return code %d", seed, ret.returncode)
             raise subprocess.CalledProcessError(ret.returncode, predict_cmd)
 
-        pred_file = os.path.join(seed_artifact_dir, "predictions", "test_predictions.npz")
         if not os.path.isfile(pred_file):
             raise FileNotFoundError(f"Seed {seed} completed without prediction artifact: {pred_file}")
         pred_paths.append(pred_file)
