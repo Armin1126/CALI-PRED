@@ -649,6 +649,7 @@ def create_dataloaders(
     val_frac: float = 0.15,
     random_state: int = 42,
     num_workers: int = 0,
+    external_test_path: Optional[str] = None,
 ) -> Tuple["RealDataset", "RealDataset", "RealDataset",
            torch.utils.data.DataLoader, torch.utils.data.DataLoader,
            torch.utils.data.DataLoader]:
@@ -657,8 +658,11 @@ def create_dataloaders(
 
     **Time-based split, not random shuffle**: for time-series data, random
     shuffling creates data leakage (future data informing past predictions).
-    Instead, the first ``train_frac`` of the timeline goes to training, the
-    next ``val_frac`` to validation, and the remainder to testing.
+    By default, the input CSV is split into train/validation/test using
+    ``train_frac`` and ``val_frac``. When ``external_test_path`` is provided,
+    ``file_path`` is the official training series, its final ``val_frac`` is
+    reserved for validation, and the independent external CSV is reserved
+    entirely for test.
 
     Parameters
     ----------
@@ -677,11 +681,16 @@ def create_dataloaders(
     train_frac : float, default 0.70
         Fraction of total timesteps for training.
     val_frac : float, default 0.15
-        Fraction for validation. Test gets the remainder.
+        Fraction for validation. With an external test file, this fraction is
+        taken from the end of the training CSV; otherwise test gets the
+        remainder after train and validation.
     random_state : int, default 42
         Seed for reproducibility.
     num_workers : int, default 0
         Number of DataLoader worker processes (0 = main process only).
+    external_test_path : Optional[str], default None
+        Independent test CSV. Its schema must match the training CSV. The
+        scaler is fitted only on the training portion of ``file_path``.
 
     Returns
     -------
@@ -693,14 +702,14 @@ def create_dataloaders(
         raise ValueError(f"train_frac must be in (0, 1); got {train_frac}.")
     if not (0.0 < val_frac < 1.0):
         raise ValueError(f"val_frac must be in (0, 1); got {val_frac}.")
-    if train_frac + val_frac >= 1.0:
+    if external_test_path is None and train_frac + val_frac >= 1.0:
         raise ValueError(
             f"train_frac + val_frac must be < 1.0; "
             f"got {train_frac} + {val_frac} = {train_frac + val_frac}."
         )
 
-    # Step 1: Load the full dataset to get total length and fit the scaler
-    # on the training portion only.
+    # Load the training series and optionally an independent official test
+    # series. Resolve the same expected sensor schema in both files.
     key = dataset_name.strip().lower()
     loader = IndustrialDataLoader(random_state=random_state)
     df = loader.load_iiot_data(dataset_name, file_path)
@@ -714,39 +723,65 @@ def create_dataloaders(
         "Torque_Nm": ["Torque [Nm]", "Torque_Nm"],
         "Tool_wear_min": ["Tool wear [min]", "Tool_wear_min"],
     }
-    col_renames = {}
-    resolved_cols = []
-    for ecol in expected_cols:
-        if ecol in df.columns:
-            resolved_cols.append(ecol)
-        elif ecol in _COLUMN_ALIASES:
-            for alias in _COLUMN_ALIASES[ecol]:
-                if alias in df.columns:
-                    col_renames[alias] = ecol
-                    resolved_cols.append(ecol)
-                    break
-        else:
-            for dc in df.columns:
-                if ecol.lower().replace("_", " ") in dc.lower():
-                    col_renames[dc] = ecol
-                    resolved_cols.append(ecol)
-                    break
+    def resolve_sensor_columns(frame: pd.DataFrame, source_path: str):
+        frame = frame.copy()
+        col_renames = {}
+        resolved_cols = []
+        for expected_col in expected_cols:
+            if expected_col in frame.columns:
+                resolved_cols.append(expected_col)
+            elif expected_col in _COLUMN_ALIASES:
+                for alias in _COLUMN_ALIASES[expected_col]:
+                    if alias in frame.columns:
+                        col_renames[alias] = expected_col
+                        resolved_cols.append(expected_col)
+                        break
+            else:
+                for column in frame.columns:
+                    if expected_col.lower().replace("_", " ") in column.lower():
+                        col_renames[column] = expected_col
+                        resolved_cols.append(expected_col)
+                        break
+        if col_renames:
+            frame = frame.rename(columns=col_renames)
+        missing_cols = [col for col in expected_cols if col not in resolved_cols]
+        if missing_cols:
+            raise ValueError(
+                f"Dataset schema mismatch for '{source_path}': missing expected "
+                f"channels {missing_cols}. Refusing to train/evaluate on a silent subset."
+            )
+        return frame, resolved_cols
 
-    if col_renames:
-        df = df.rename(columns=col_renames)
-
-    missing_cols = [col for col in expected_cols if col not in resolved_cols]
-    if missing_cols:
-        raise ValueError(
-            f"Dataset schema mismatch for '{file_path}': missing expected "
-            f"channels {missing_cols}. Refusing to train/evaluate on a silent subset."
-        )
+    df, resolved_cols = resolve_sensor_columns(df, file_path)
     valid_sensor_rows = df[resolved_cols].notna().all(axis=1).to_numpy()
     sensor_df = df.loc[valid_sensor_rows, resolved_cols].reset_index(drop=True)
     total_len = len(sensor_df)
 
-    train_end = int(total_len * train_frac)
-    val_end = int(total_len * (train_frac + val_frac))
+    test_df = None
+    test_valid_sensor_rows = None
+    test_sensor_df = None
+    if external_test_path is None:
+        train_end = int(total_len * train_frac)
+        val_end = int(total_len * (train_frac + val_frac))
+    else:
+        train_end = int(total_len * (1.0 - val_frac))
+        val_end = total_len
+        if train_end <= window_size + forecast_horizon:
+            raise ValueError(
+                f"Training CSV has too few complete rows ({total_len}) for the "
+                f"requested validation fraction {val_frac} and window size {window_size}."
+            )
+        test_df = loader.load_iiot_data(dataset_name, external_test_path)
+        test_df, test_cols = resolve_sensor_columns(test_df, external_test_path)
+        if test_cols != resolved_cols:
+            raise ValueError("External test sensor columns/order do not match the training CSV.")
+        test_valid_sensor_rows = test_df[resolved_cols].notna().all(axis=1).to_numpy()
+        test_sensor_df = test_df.loc[test_valid_sensor_rows, resolved_cols].reset_index(drop=True)
+        if len(test_sensor_df) <= window_size + forecast_horizon:
+            raise ValueError(
+                f"External test CSV has too few complete rows ({len(test_sensor_df)}) "
+                f"for window size {window_size}."
+            )
 
     # Fit scaler on training portion ONLY (prevent data leakage)
     train_scaler = StandardScaler()
@@ -800,7 +835,7 @@ def create_dataloaders(
             )
             return x, target, ts
 
-    # Scale each split using the train-fitted scaler
+    # Scale every split using the train-fitted scaler.
     full_array = sensor_df.to_numpy(dtype=np.float64)
 
     # Timestamps
@@ -828,11 +863,36 @@ def create_dataloaders(
 
     X_train = train_scaler.transform(full_array[:train_end])
     X_val = train_scaler.transform(full_array[train_end:val_end])
-    X_test = train_scaler.transform(full_array[val_end:])
+    if external_test_path is None:
+        X_test = train_scaler.transform(full_array[val_end:])
+    else:
+        X_test = train_scaler.transform(test_sensor_df.to_numpy(dtype=np.float64))
 
     ts_train = ts_all[:train_end]
     ts_val = ts_all[train_end:val_end]
-    ts_test = ts_all[val_end:]
+    if external_test_path is None:
+        ts_test = ts_all[val_end:]
+    else:
+        test_timestamp_col = next(
+            (candidate for candidate in ("timestamp", "Timestamp", "datetime", "date", "time")
+             if candidate in test_df.columns),
+            None,
+        )
+        if test_timestamp_col is not None:
+            try:
+                test_ts_series = pd.to_datetime(test_df[test_timestamp_col], errors="raise")
+                test_ts_ns = test_ts_series.to_numpy(dtype="datetime64[ns]").astype(np.int64)
+                test_ts_all = (test_ts_ns / 1e9).astype(np.float64)
+            except Exception:
+                test_ts_all = np.arange(len(test_df), dtype=np.float64) + total_len
+        else:
+            # Headerless benchmark files such as TEP have row order but no
+            # physical timestamps. Use a monotonic sample index so the held-
+            # out series cannot collide with the training/validation indices.
+            test_ts_all = np.arange(len(test_df), dtype=np.float64) + total_len
+        ts_test = test_ts_all[test_valid_sensor_rows]
+        if len(ts_test) != len(test_sensor_df):
+            raise RuntimeError("External test timestamp/sensor row alignment failed.")
 
     n_features = len(resolved_cols)
     train_ds = _SlicedDataset(
@@ -861,15 +921,22 @@ def create_dataloaders(
         drop_last=False,
     )
 
-    logger.info(
-        "Created time-based splits: train=%d windows, val=%d windows, "
-        "test=%d windows (total timesteps=%d, split at [%d, %d]).",
-        len(train_ds), len(val_ds), len(test_ds),
-        total_len, train_end, val_end,
-    )
+    if external_test_path is None:
+        logger.info(
+            "Created time-based splits: train=%d windows, val=%d windows, "
+            "test=%d windows (total timesteps=%d, split at [%d, %d]).",
+            len(train_ds), len(val_ds), len(test_ds),
+            total_len, train_end, val_end,
+        )
+    else:
+        logger.info(
+            "Created official external-test splits: train=%d windows, val=%d "
+            "windows, test=%d windows (train rows=%d, external test rows=%d).",
+            len(train_ds), len(val_ds), len(test_ds), train_end,
+            len(test_sensor_df),
+        )
 
     return train_ds, val_ds, test_ds, train_loader, val_loader, test_loader
-
 
 # --------------------------------------------------------------------------- #
 # Real corruption injector for fault-validation experiments
