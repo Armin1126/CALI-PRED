@@ -300,18 +300,23 @@ class ImputationReliabilityEngine:
     # ------------------------------------------------------------------ #
     # 1. Ensemble imputation
     # ------------------------------------------------------------------ #
-    def impute_ensemble(self, X_corrupted: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    def impute_ensemble(
+        self, X_corrupted: np.ndarray, mask: np.ndarray,
+        return_validation: bool = False,
+    ):
         """
         Reconstruct missing values using a SAITS-style and a BRITS-style
         model in parallel, returning both plausible reconstructions
         without collapsing them to a single point estimate.
 
         Each model is briefly trained in a self-supervised manner: a
-        random subset of the already-observed entries is additionally
-        hidden, and the model is optimized to reconstruct exactly those
-        entries (a masked-autoencoding objective). Observed values are
-        then preserved as-is in the returned output; only genuinely
-        missing positions are replaced by the model's prediction.
+        shared random subset of observed entries is withheld from both
+        models and used to estimate reconstruction error. This validation
+        subset is selected only from values available in the input; the
+        original values at artificially missing positions are never used
+        to compute IRI. Observed values are preserved in the deployed
+        reconstruction, while only genuinely missing positions are
+        replaced by model predictions.
 
         Parameters
         ----------
@@ -321,13 +326,16 @@ class ImputationReliabilityEngine:
         mask : np.ndarray, shape (T, K)
             Binary mask, 1 = observed, 0 = missing, aligned with
             ``X_corrupted``.
+        return_validation : bool, default False
+            If true, also return the model predictions at the shared
+            self-supervised holdout positions and the corresponding mask.
 
         Returns
         -------
-        np.ndarray, shape (M, T, K)
-            Ensemble of reconstructions, ``M=2``: index 0 is the
-            SAITS-style (self-attention) reconstruction, index 1 is the
-            BRITS-style (recurrent) reconstruction.
+        By default, an ensemble array of shape ``(M, T, K)``. If
+        ``return_validation`` is true, returns ``(ensemble, validation,
+        holdout_mask)``; the validation array contains reconstructions
+        generated while the held-out observed entries were hidden.
 
         Raises
         ------
@@ -349,37 +357,57 @@ class ImputationReliabilityEngine:
             mask.astype(np.float32), device=self.device
         ).unsqueeze(0)  # (1, T, K)
 
+        holdout_np = (self._rng.random(mask.shape) < self.holdout_frac) & mask.astype(bool)
+        observed_positions = np.argwhere(mask.astype(bool))
+        if observed_positions.size and not holdout_np.any():
+            selected = observed_positions[int(self._rng.integers(0, len(observed_positions)))]
+            holdout_np[tuple(selected)] = True
+        holdout_tensor = torch.as_tensor(
+            holdout_np.astype(np.float32), device=self.device
+        ).unsqueeze(0)
+
         saits = _SAITSStub(self.n_features, d_model=self.d_model).to(self.device)
         brits = _BRITSStub(self.n_features, hidden_size=self.d_model).to(self.device)
 
-        saits_out = self._fit_and_reconstruct(saits, x_tensor, mask_tensor)
-        brits_out = self._fit_and_reconstruct(brits, x_tensor, mask_tensor)
+        saits_out, saits_validation = self._fit_and_reconstruct(
+            saits, x_tensor, mask_tensor, holdout_tensor,
+        )
+        brits_out, brits_validation = self._fit_and_reconstruct(
+            brits, x_tensor, mask_tensor, holdout_tensor,
+        )
 
         ensemble_outputs = np.stack([saits_out, brits_out], axis=0)  # (2, T, K)
         logger.info(
             "Ensemble imputation complete: models=%s, shape=%s.",
             self.model_names, ensemble_outputs.shape,
         )
+        if return_validation:
+            validation_outputs = np.stack(
+                [saits_validation, brits_validation], axis=0,
+            )
+            return ensemble_outputs, validation_outputs, holdout_np.astype(np.int8)
         return ensemble_outputs
 
     def _fit_and_reconstruct(
-        self, model: nn.Module, x_tensor: torch.Tensor, mask_tensor: torch.Tensor
-    ) -> np.ndarray:
+        self,
+        model: nn.Module,
+        x_tensor: torch.Tensor,
+        mask_tensor: torch.Tensor,
+        holdout_tensor: torch.Tensor,
+    ) -> Tuple[np.ndarray, np.ndarray]:
         """
         Self-supervised training loop shared by both stub architectures.
 
-        An additional "artificial holdout" mask is drawn from the
-        *observed* entries; the model is trained to minimize MSE between
-        its prediction and the true values at those held-out positions
-        only (never on already-missing positions, since ground truth
-        isn't available there). After training, a final forward pass
-        uses the *original* mask to produce the deployed reconstruction,
-        with observed entries copied through unchanged.
+        A shared holdout mask is drawn from observed entries. The model
+        learns from the remaining observed entries and is evaluated at
+        the withheld positions. The returned validation prediction is
+        produced with those positions still hidden. A separate forward
+        pass with the full observation mask produces the deployed
+        reconstruction; observed values are copied through unchanged.
         """
         _, T, K = x_tensor.shape
-        holdout = (torch.rand(1, T, K, device=self.device) < self.holdout_frac).float()
-        holdout = holdout * mask_tensor  # can only hold out truly-observed entries
-        train_mask = mask_tensor * (1.0 - holdout)  # what the model is allowed to see
+        holdout = holdout_tensor * mask_tensor
+        train_mask = mask_tensor * (1.0 - holdout)
 
         optimizer = torch.optim.Adam(model.parameters(), lr=self.lr)
         loss_fn = nn.MSELoss()
@@ -401,12 +429,16 @@ class ImputationReliabilityEngine:
 
         model.eval()
         with torch.no_grad():
+            validation_prediction = model(x_tensor, train_mask)
             final_pred = model(x_tensor, mask_tensor)
             # Preserve true observed values; only trust the model at
             # genuinely missing positions.
             reconstructed = mask_tensor * x_tensor + (1.0 - mask_tensor) * final_pred
 
-        return reconstructed.squeeze(0).cpu().numpy()
+        return (
+            reconstructed.squeeze(0).cpu().numpy(),
+            validation_prediction.squeeze(0).cpu().numpy(),
+        )
 
     # ------------------------------------------------------------------ #
     # 2. Ensemble variance (epistemic disagreement proxy)
@@ -480,13 +512,14 @@ class ImputationReliabilityEngine:
             Mean reconstruction across ensemble members (typically
             ``ensemble_outputs.mean(axis=0)``).
         X_ground_truth : np.ndarray, shape (T, K)
-            The true, pre-corruption values (only meaningful at positions
-            selected by ``evaluation_mask``).
+            Reference values available in the corrupted input before the
+            artificial self-supervised holdout is applied. Do not pass
+            original values for naturally or synthetically missing entries.
         evaluation_mask : np.ndarray, shape (T, K)
-            Binary mask, 1 = "this position was deliberately withheld and
-            its true value is known for validation purposes," 0 =
-            elsewhere. Typically a subset of the overall injected
-            missingness mask.
+            Binary mask marking observed input entries withheld from the
+            imputers for self-supervised validation. It must be a subset
+            of the observation mask; naturally/synthetically missing
+            positions must not be selected because their values are unknown.
 
         Returns
         -------
@@ -502,7 +535,8 @@ class ImputationReliabilityEngine:
         Raises
         ------
         ValueError
-            If shapes of the three arrays don't match.
+            If shapes of the three arrays don't match or the validation
+            mask selects values that are not finite.
         """
         if not (X_imputed_mean.shape == X_ground_truth.shape == evaluation_mask.shape):
             raise ValueError(
@@ -519,6 +553,10 @@ class ImputationReliabilityEngine:
             )
             return 0.0
 
+        selected_values = X_ground_truth[evaluation_mask.astype(bool)]
+        if not np.isfinite(selected_values).all():
+            raise ValueError("Self-supervised validation targets must be finite observed input values.")
+
         errors = (X_imputed_mean - X_ground_truth) * evaluation_mask
         mse = float(np.sum(errors ** 2) / n_eval)
         rmse = float(np.sqrt(mse))
@@ -527,7 +565,7 @@ class ImputationReliabilityEngine:
         # positions so epsilon_recon is scale-invariant (a RMSE of 1.0 on a
         # unit-variance signal is very different from RMSE of 1.0 on a
         # signal with std of 100).
-        gt_values = X_ground_truth[evaluation_mask.astype(bool)]
+        gt_values = selected_values
         gt_std = float(np.std(gt_values)) if gt_values.size > 0 else 1.0
         gt_std = max(gt_std, 1e-8)
         nrmse = rmse / gt_std
@@ -579,8 +617,10 @@ class ImputationReliabilityEngine:
         ensemble_outputs : np.ndarray, shape (M, T, K)
             Stacked ensemble reconstructions (see :meth:`impute_ensemble`).
         X_ground_truth : np.ndarray, shape (T, K)
-            True pre-corruption values, used only at ``evaluation_mask``
-            positions to compute epsilon_recon.
+            Values from the corrupted input at observed positions. The
+            ``evaluation_mask`` must select only observed values deliberately
+            withheld from the imputers; unavailable pre-corruption values must
+            never be supplied here.
         evaluation_mask : np.ndarray, shape (T, K)
             Binary mask marking positions with known ground truth for
             self-supervised validation.
@@ -641,7 +681,8 @@ class ImputationReliabilityEngine:
         self,
         X_corrupted_batch: np.ndarray,
         mask_batch: np.ndarray,
-    ) -> np.ndarray:
+        return_validation: bool = False,
+    ):
         """
         Process a batch of corrupted windows through the SAITS/BRITS ensemble
         in a single batched forward pass.
@@ -652,6 +693,11 @@ class ImputationReliabilityEngine:
             Batch of corrupted time-series windows with NaN at missing positions.
         mask_batch : np.ndarray, shape (B, T, K)
             Binary masks (1 = observed, 0 = missing).
+
+        If ``return_validation=True``, return ``(ensemble, validation,
+        holdout_mask)``. Validation predictions and the shared mask cover
+        observed input values deliberately withheld from both imputers; these
+        are the only targets intended for IRI reconstruction validation.
 
         Returns
         -------
@@ -673,14 +719,25 @@ class ImputationReliabilityEngine:
             mask_batch.astype(np.float32), device=self.device
         )  # (B, T, K)
 
-        if self.random_state is not None:
-            torch.manual_seed(self.random_state)
+        holdout_np = (self._rng.random(mask_batch.shape) < self.holdout_frac) & mask_batch.astype(bool)
+        for i in range(B):
+            observed_positions = np.argwhere(mask_batch[i].astype(bool))
+            if observed_positions.size and not holdout_np[i].any():
+                selected = observed_positions[int(self._rng.integers(0, len(observed_positions)))]
+                holdout_np[i, selected[0], selected[1]] = True
+        holdout_tensor = torch.as_tensor(
+            holdout_np.astype(np.float32), device=self.device
+        )
 
         saits = _SAITSStub(self.n_features, d_model=self.d_model).to(self.device)
         brits = _BRITSStub(self.n_features, hidden_size=self.d_model).to(self.device)
 
-        saits_out = self._fit_and_reconstruct(saits, x_tensor, mask_tensor)  # (B, T, K)
-        brits_out = self._fit_and_reconstruct(brits, x_tensor, mask_tensor)  # (B, T, K)
+        saits_out, saits_validation = self._fit_and_reconstruct(
+            saits, x_tensor, mask_tensor, holdout_tensor,
+        )
+        brits_out, brits_validation = self._fit_and_reconstruct(
+            brits, x_tensor, mask_tensor, holdout_tensor,
+        )
 
         # Stack: (M=2, B, T, K)
         ensemble = np.stack([saits_out, brits_out], axis=0)
@@ -688,6 +745,9 @@ class ImputationReliabilityEngine:
             "Batch ensemble imputation complete: B=%d, models=%s, shape=%s.",
             B, self.model_names, ensemble.shape,
         )
+        if return_validation:
+            validation = np.stack([saits_validation, brits_validation], axis=0)
+            return ensemble, validation, holdout_np.astype(np.int8)
         return ensemble
 
     # ------------------------------------------------------------------ #
@@ -708,6 +768,9 @@ class ImputationReliabilityEngine:
         X_corrupted_batch : np.ndarray, shape (B, T, K)
         mask_batch : np.ndarray, shape (B, T, K)
         X_ground_truth_batch : np.ndarray, shape (B, T, K)
+            Retained for API compatibility. It is not used: IRI validation
+            targets are drawn only from observed entries in
+            ``X_corrupted_batch``.
         eps : float, default 1e-3
 
         Returns
@@ -718,12 +781,16 @@ class ImputationReliabilityEngine:
         B, T, K = X_corrupted_batch.shape
         iri_batch = np.empty((B, T, K), dtype=np.float64)
 
+        ensemble_batch, validation_batch, eval_mask_batch = self.impute_ensemble_batch(
+            X_corrupted_batch, mask_batch, return_validation=True,
+        )
         for i in range(B):
-            ensemble_i = self.impute_ensemble(X_corrupted_batch[i], mask_batch[i])
-            # evaluation_mask: use the injection mask itself (where we know GT)
-            eval_mask_i = (1 - mask_batch[i]).astype(np.int8)
+            iri_outputs = ensemble_batch[:, i].copy()
+            eval_mask_i = eval_mask_batch[i].astype(bool)
+            iri_outputs[:, eval_mask_i] = validation_batch[:, i][:, eval_mask_i]
+            observed_values = np.nan_to_num(X_corrupted_batch[i], nan=0.0)
             iri_batch[i] = self.compute_iri(
-                ensemble_i, X_ground_truth_batch[i], eval_mask_i, eps=eps,
+                iri_outputs, observed_values, eval_mask_batch[i], eps=eps,
             )
 
         return iri_batch
@@ -746,7 +813,7 @@ if __name__ == "__main__":
         axis=1,
     ).astype(np.float32)
 
-    # --- Inject missingness (contiguous blocks), keep an evaluation subset ----- #
+    # --- Inject missingness (contiguous blocks) ------------------------------- #
     full_mask = np.ones((T_DEMO, K_DEMO), dtype=np.int8)
     n_blocks = 6
     block_len = 8
@@ -758,27 +825,21 @@ if __name__ == "__main__":
     X_corrupted = X_ground_truth.copy()
     X_corrupted[full_mask == 0] = np.nan
 
-    # Evaluation mask: half of the injected-missing positions, where we
-    # (as the harness) still retain the true value for validation. In a
-    # real pipeline this comes from the synthetic corruption step in
-    # data_loader.py, which knows ground truth by construction.
-    missing_positions = np.argwhere(full_mask == 0)
-    rng.shuffle(missing_positions)
-    eval_positions = missing_positions[: len(missing_positions) // 2]
-    evaluation_mask = np.zeros_like(full_mask)
-    for (tt, kk) in eval_positions:
-        evaluation_mask[tt, kk] = 1
-
-    print(f"[OK] Injected missingness: {int((1 - full_mask.mean()) * 100)}% missing, "
-          f"{evaluation_mask.sum()} positions held out for validation.")
+    print(f"[OK] Injected missingness: {int((1 - full_mask.mean()) * 100)}% missing.")
 
     # --- Run the reliability engine -------------------------------------------- #
     engine = ImputationReliabilityEngine(
         n_features=K_DEMO, epochs=60, holdout_frac=0.15, random_state=11
     )
 
-    ensemble_outputs = engine.impute_ensemble(X_corrupted, full_mask)
+    ensemble_outputs, validation_outputs, evaluation_mask = engine.impute_ensemble(
+        X_corrupted, full_mask, return_validation=True,
+    )
     assert ensemble_outputs.shape == (2, T_DEMO, K_DEMO), "Unexpected ensemble shape."
+    iri_validation_outputs = ensemble_outputs.copy()
+    validation_positions = evaluation_mask.astype(bool)
+    iri_validation_outputs[:, validation_positions] = validation_outputs[:, validation_positions]
+    print(f"[OK] Self-supervised holdout: {int(evaluation_mask.sum())} observed input values.")
     print(f"[OK] Ensemble output shape: {ensemble_outputs.shape} "
           f"(models={engine.model_names})")
 
@@ -792,7 +853,11 @@ if __name__ == "__main__":
     assert 0.0 <= epsilon_recon < 1.0
     print(f"[OK] epsilon_recon (self-supervised reconstruction error): {epsilon_recon:.4f}")
 
-    iri = engine.compute_iri(ensemble_outputs, X_ground_truth, evaluation_mask)
+    iri = engine.compute_iri(
+        iri_validation_outputs,
+        np.nan_to_num(X_corrupted, nan=0.0),
+        evaluation_mask,
+    )
     assert iri.shape == (T_DEMO, K_DEMO)
     assert np.all((iri >= 0.0) & (iri <= 1.0)), "IRI must be bounded in [0, 1]."
     print(f"[OK] IRI grid -> min={iri.min():.4f}, max={iri.max():.4f}, mean={iri.mean():.4f}")
@@ -806,4 +871,5 @@ if __name__ == "__main__":
           f"vs. observed positions: {iri[observed_bool].mean():.4f}")
 
     print("\nAll smoke tests passed.")
+
 
